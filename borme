@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Paolo AC
+# Distribuido bajo MIT. El texto completo va en LICENSE.
+
+"""borme — consulta el Boletín Oficial del Registro Mercantil desde el terminal.
+
+    borme dia [FECHA]
+    borme buscar TEXTO [--desde FECHA] [--hasta FECHA]
+
+Todas aceptan --json o --csv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+API = "https://www.boe.es/datosabiertos/api/borme/sumario/{}"
+DOCUMENTO = "https://www.boe.es/diario_borme/xml.php?id={}"
+UA = "borme-cli/1.0 (consulta los datos abiertos del BOE)"
+PETICIONES_POR_SEGUNDO = 4
+HILOS = 6
+DIAS_ATRAS = 20
+PRIMER_DIA = dt.date(2009, 1, 2)
+
+COLUMNAS = ["fecha", "seccion", "apartado", "provincia", "id", "nombre", "detalle", "url"]
+
+
+class ErrorBorme(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def limpio(texto):
+    return " ".join((texto or "").split())
+
+
+def cuantos(n, singular, plural):
+    return "{} {}".format(n, singular if n == 1 else plural)
+
+
+def lista(valor):
+    """La API convierte en objeto los elementos únicos; se normaliza a lista."""
+    if valor is None:
+        return []
+    if isinstance(valor, list):
+        return valor
+    return [valor]
+
+
+def sin_acentos(texto):
+    desc = unicodedata.normalize("NFKD", str(texto))
+    return "".join(c for c in desc if not unicodedata.combining(c)).casefold().strip()
+
+
+class Limitador:
+    def __init__(self, por_segundo):
+        self.intervalo = 1.0 / por_segundo
+        self.lock = threading.Lock()
+        self.siguiente = 0.0
+
+    def esperar(self):
+        with self.lock:
+            ahora = time.monotonic()
+            if self.siguiente > ahora:
+                time.sleep(self.siguiente - ahora)
+                ahora = self.siguiente
+            self.siguiente = ahora + self.intervalo
+
+
+LIMITADOR = Limitador(PETICIONES_POR_SEGUNDO)
+
+
+def peticion(url, acepta="application/json", intentos=3):
+    """GET con reintentos. Devuelve el cuerpo, o None si la API responde 404."""
+    ultimo = None
+    for intento in range(intentos):
+        LIMITADOR.esperar()
+        pedido = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": acepta})
+        try:
+            with urllib.request.urlopen(pedido, timeout=45) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            ultimo = ErrorBorme("el BOE respondió HTTP {}".format(exc.code))
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            ultimo = ErrorBorme("no se pudo conectar: {}".format(exc))
+        time.sleep(1 + intento)
+    raise ultimo or ErrorBorme("petición fallida")
+
+
+def fecha_de(texto, nombre):
+    texto = (texto or "").strip()
+    for formato in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(texto, formato).date()
+        except ValueError:
+            continue
+    raise ErrorBorme("{} debe ser una fecha del tipo 2026-11-27 o 20261127".format(nombre))
+
+
+# --------------------------------------------------------------------------
+# consultas
+# --------------------------------------------------------------------------
+
+_CACHE = {}
+
+
+def sumario(fecha):
+    """Sumario del BORME de un día, o None si ese día no hubo boletín."""
+    if fecha in _CACHE:
+        return _CACHE[fecha]
+    cuerpo = peticion(API.format(fecha.strftime("%Y%m%d")))
+    if cuerpo is None:
+        _CACHE[fecha] = None
+        return None
+    try:
+        datos = json.loads(cuerpo)
+    except json.JSONDecodeError:
+        raise ErrorBorme("el BOE devolvió algo que no es JSON para el {}".format(fecha))
+    _CACHE[fecha] = datos
+    return datos
+
+
+def ultimo_dia_publicado():
+    """Busca hacia atrás el último día con BORME."""
+    hoy = dt.date.today()
+    for atras in range(DIAS_ATRAS):
+        fecha = hoy - dt.timedelta(days=atras)
+        if fecha < PRIMER_DIA:
+            break
+        if sumario(fecha) is not None:
+            if atras:
+                log("no hay BORME de hoy; se usa el {}".format(fecha.isoformat()))
+            return fecha
+    raise ErrorBorme(
+        "no se encontró ningún BORME en los últimos {} días".format(DIAS_ATRAS)
+    )
+
+
+def fila(vacio, **campos):
+    fila = {columna: "" for columna in COLUMNAS}
+    fila.update(campos)
+    return fila
+
+
+def filas_de_sumario(datos, fecha):
+    """Una fila por documento del sumario."""
+    filas = []
+    for dia in lista((datos.get("data") or {}).get("sumario", {}).get("diario")):
+        for seccion in lista(dia.get("seccion")):
+            codigo = limpio(seccion.get("codigo"))
+            for item in lista(seccion.get("item")):
+                filas.append(fila_de_item(item, fecha, codigo, ""))
+            for apartado in lista(seccion.get("apartado")):
+                nombre_apartado = limpio(apartado.get("nombre"))
+                for item in lista(apartado.get("item")):
+                    filas.append(fila_de_item(item, fecha, codigo, nombre_apartado))
+    return filas
+
+
+def fila_de_item(item, fecha, seccion, apartado):
+    if not isinstance(item, dict):
+        item = {"titulo": item}
+    titulo = limpio(item.get("titulo"))
+    return fila(
+        "",
+        fecha=fecha.isoformat(),
+        seccion=seccion,
+        apartado=apartado,
+        provincia=titulo if seccion == "A" else "",
+        id=item.get("identificador") or "",
+        nombre=titulo,
+        detalle="",
+        url=((item.get("url_pdf") or {}).get("texto") or ""),
+    )
+
+
+def empresas_de(documento_id):
+    """Sociedades y actos de un documento de la sección primera."""
+    cuerpo = peticion(DOCUMENTO.format(documento_id), acepta="application/xml")
+    if not cuerpo:
+        return []
+    try:
+        raiz = ET.fromstring(cuerpo)
+    except ET.ParseError:
+        raise ErrorBorme("el documento {} no es XML válido".format(documento_id))
+    empresas = []
+    actual = None
+    for parrafo in raiz.iter("p"):
+        clase = parrafo.get("class") or ""
+        texto = limpio("".join(parrafo.itertext()))
+        if clase == "articulo":
+            if actual:
+                empresas.append(actual)
+            numero, nombre = separar_numero(texto)
+            actual = {"numero": numero, "nombre": nombre, "acto": ""}
+        elif actual is not None and clase.startswith("parrafo") and texto:
+            actual["acto"] = (actual["acto"] + " " + texto).strip()
+    if actual:
+        empresas.append(actual)
+    return empresas
+
+
+def separar_numero(texto):
+    """'536385 - ABRASIVOS MANHATTAN SA.' → ('536385', 'ABRASIVOS MANHATTAN SA.')"""
+    coincide = re.match(r"^(\d+)\s*[-–]\s*(.+)$", texto)
+    if coincide:
+        return coincide.group(1), coincide.group(2).strip()
+    return "", texto
+
+
+# --------------------------------------------------------------------------
+# salida
+# --------------------------------------------------------------------------
+
+
+def recortar(texto, ancho):
+    texto = limpio(texto)
+    return texto if len(texto) <= ancho else texto[: ancho - 1] + "…"
+
+
+def tabla(cabecera, filas, anchos=None):
+    if anchos:
+        filas = [
+            [recortar(c, anchos[i]) if anchos[i] else c for i, c in enumerate(f)]
+            for f in filas
+        ]
+    maximos = [
+        max(len(str(f[i])) for f in [cabecera] + filas) for i in range(len(cabecera))
+    ]
+    salida = []
+    for f in [cabecera] + filas:
+        salida.append(
+            "  ".join(str(c).ljust(maximos[i]) for i, c in enumerate(f)).rstrip()
+        )
+    return salida
+
+
+def salida(filas, campos, modo, cabecera, anchos=None):
+    if modo == "json":
+        print(json.dumps(filas, ensure_ascii=False, indent=2))
+        return
+    if modo == "csv":
+        escritor = csv.writer(sys.stdout, lineterminator="\n")
+        escritor.writerow(cabecera)
+        for f in filas:
+            escritor.writerow([f.get(c) or "" for c in campos])
+        return
+    print(
+        "\n".join(
+            tabla(
+                cabecera,
+                [[f.get(c) or "" for c in campos] for f in filas],
+                anchos,
+            )
+        )
+    )
+
+
+def modo_de(args):
+    return "json" if args.json else "csv" if args.csv else "texto"
+
+
+def cualquier(filas, campo):
+    return any(f.get(campo) for f in filas)
+
+
+def limitar(filas, limite):
+    if not limite or limite <= 0:
+        return filas
+    return filas[:limite]
+
+
+# --------------------------------------------------------------------------
+# comandos
+# --------------------------------------------------------------------------
+
+
+def cmd_dia(args):
+    modo = modo_de(args)
+    if args.fecha:
+        fecha = fecha_de(args.fecha, "FECHA")
+        datos = sumario(fecha)
+        if datos is None:
+            if fecha < PRIMER_DIA:
+                log(
+                    "el BORME en línea empieza el {}; no hay nada anterior".format(
+                        PRIMER_DIA.isoformat()
+                    )
+                )
+            else:
+                log("no hubo BORME el {} (fin de semana o festivo)".format(fecha.isoformat()))
+            return 1
+    else:
+        fecha = ultimo_dia_publicado()
+        datos = sumario(fecha)
+
+    filas = filas_de_sumario(datos, fecha)
+    if args.seccion:
+        seccion = args.seccion.strip().upper()
+        if seccion not in ("A", "C"):
+            raise ErrorBorme("--seccion admite A (actos inscritos) o C (anuncios)")
+        filas = [f for f in filas if f["seccion"] == seccion]
+    if args.provincia:
+        patron = sin_acentos(args.provincia)
+        filas = [
+            f
+            for f in filas
+            if f["provincia"] and patron in sin_acentos(f["provincia"])
+        ]
+    if not filas:
+        log("el BORME del {} no tiene documentos con ese filtro".format(fecha.isoformat()))
+        return 1
+    if not args.json and not args.csv:
+        log(
+            "BORME del {}: {}".format(
+                fecha.isoformat(), cuantos(len(filas), "documento", "documentos")
+            )
+        )
+    mostradas = limitar(filas, args.limite)
+    if modo == "texto":
+        salida(
+            mostradas,
+            ["id", "apartado", "nombre"],
+            modo,
+            ["id", "apartado", "nombre"],
+            anchos=(24, 32, 52),
+        )
+        log("las url de cada documento van con --csv o --json")
+    else:
+        salida(mostradas, COLUMNAS, modo, COLUMNAS)
+    return 0
+
+
+def cmd_buscar(args):
+    modo = modo_de(args)
+    patron = sin_acentos(args.texto)
+    if not patron:
+        raise ErrorBorme("el texto a buscar no puede estar vacío")
+
+    secciones = (args.seccion or "C").strip().upper()
+    if secciones not in ("A", "C"):
+        raise ErrorBorme("--seccion admite A (actos inscritos) o C (anuncios)")
+    if secciones == "A" and not args.actos:
+        raise ErrorBorme(
+            "el sumario de la sección A solo trae el nombre de la provincia; "
+            "para buscar sociedades en los actos inscritos usa --actos"
+        )
+
+    if args.desde:
+        desde = fecha_de(args.desde, "--desde")
+    elif args.hasta:
+        desde = fecha_de(args.hasta, "--hasta")
+    else:
+        desde = ultimo_dia_publicado()
+    if args.hasta:
+        hasta = fecha_de(args.hasta, "--hasta")
+    elif args.desde:
+        hasta = dt.date.today()
+    else:
+        hasta = desde
+    if desde > hasta:
+        raise ErrorBorme("--desde es posterior a --hasta")
+    if desde < PRIMER_DIA:
+        raise ErrorBorme(
+            "el BORME en línea empieza el {}; no hay nada anterior".format(PRIMER_DIA.isoformat())
+        )
+
+    dias = []
+    dia = desde
+    while dia <= hasta:
+        if dia.weekday() < 5:  # sábados y domingos no hay boletín
+            dias.append(dia)
+        dia += dt.timedelta(days=1)
+    if not dias:
+        log("el rango no incluye ningún día laborable")
+        return 1
+    if not args.json and not args.csv:
+        log(
+            "{}, del {} al {}; sección {}".format(
+                cuantos(len(dias), "día laborable", "días laborables"),
+                dias[0].isoformat(),
+                dias[-1].isoformat(),
+                secciones,
+            )
+        )
+
+    def buscar_en_dia(fecha):
+        datos = sumario(fecha)
+        if datos is None:
+            return []
+        encontradas = []
+        for f in filas_de_sumario(datos, fecha):
+            if f["seccion"] != secciones:
+                continue
+            if args.provincia:
+                if not f["provincia"] or sin_acentos(args.provincia) not in sin_acentos(f["provincia"]):
+                    continue
+            if secciones == "C":
+                if patron in sin_acentos(f["nombre"]):
+                    encontradas.append(f)
+                continue
+            # sección A con --actos: hay que abrir el documento de la provincia
+            for empresa in empresas_de(f["id"]):
+                if patron in sin_acentos(empresa["nombre"]):
+                    encontradas.append(
+                        fila(
+                            "",
+                            fecha=fecha.isoformat(),
+                            seccion=f["seccion"],
+                            apartado="",
+                            provincia=f["provincia"],
+                            id=f["id"],
+                            nombre=limpio(
+                                "{} - {}".format(empresa["numero"], empresa["nombre"])
+                                if empresa["numero"]
+                                else empresa["nombre"]
+                            ),
+                            detalle=empresa["acto"],
+                            url=f["url"],
+                        )
+                    )
+        return encontradas
+
+    with ThreadPoolExecutor(max_workers=HILOS) as pool:
+        resultados = list(pool.map(buscar_en_dia, dias))
+    filas = [f for tanda in resultados for f in tanda]
+    filas.sort(key=lambda f: (f["fecha"], f["seccion"], sin_acentos(f["nombre"])))
+    if not filas:
+        log("ningún documento del BORME coincide con {!r}".format(args.texto))
+        return 1
+    if not args.json and not args.csv:
+        log(cuantos(len(filas), "coincidencia", "coincidencias"))
+    mostradas = limitar(filas, args.limite)
+    if modo == "texto":
+        campos = ["fecha", "seccion", "provincia", "nombre", "id"]
+        if cualquier(mostradas, "detalle"):
+            campos.insert(4, "detalle")
+        salida(
+            mostradas,
+            campos,
+            modo,
+            ["fecha", "sec", "provincia", "nombre", "detalle", "id"][: len(campos)]
+            if campos != ["fecha", "seccion", "provincia", "nombre", "id"]
+            else ["fecha", "sec", "provincia", "nombre", "id"],
+            anchos=(11, 5, 26, 48, 40, 24),
+        )
+        if any(f["detalle"] for f in mostradas):
+            log("el acto completo de cada sociedad va con --csv o --json")
+    else:
+        salida(mostradas, COLUMNAS, modo, COLUMNAS)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="borme",
+        description="Consulta el Boletín Oficial del Registro Mercantil (BORME).",
+    )
+    sub = parser.add_subparsers(dest="comando", required=True)
+
+    def comun(p):
+        p.add_argument(
+            "--limite", type=int, default=None, help="número máximo de filas (0 o sin valor: todas)"
+        )
+        grupo = p.add_mutually_exclusive_group()
+        grupo.add_argument("--json", action="store_true", help="salida JSON")
+        grupo.add_argument("--csv", action="store_true", help="salida CSV")
+
+    p = sub.add_parser("dia", help="documentos publicados en el BORME de un día")
+    p.add_argument("fecha", metavar="FECHA", nargs="?",
+                   help="2026-11-27 o 20261127 (por defecto, el último día publicado)")
+    p.add_argument("--seccion", metavar="A|C", help="A = actos inscritos, C = anuncios")
+    p.add_argument("--provincia", metavar="TEXTO",
+                   help="filtra los documentos de la sección A por provincia")
+    comun(p)
+    p.set_defaults(func=cmd_dia)
+
+    p = sub.add_parser("buscar", help="busca una sociedad en el BORME")
+    p.add_argument("texto", metavar="TEXTO")
+    p.add_argument("--desde", metavar="FECHA", help="primer día del rango")
+    p.add_argument("--hasta", metavar="FECHA", help="último día del rango")
+    p.add_argument("--seccion", metavar="A|C",
+                   help="C = anuncios (por defecto), A = actos inscritos")
+    p.add_argument("--provincia", metavar="TEXTO", help="solo esa provincia")
+    p.add_argument("--actos", action="store_true",
+                   help="busca dentro de los actos inscritos de la sección A")
+    comun(p)
+    p.set_defaults(func=cmd_buscar)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ErrorBorme as exc:
+        log("error: {}".format(exc))
+        return 2
+    except OSError as exc:
+        log("error de red: {}".format(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
